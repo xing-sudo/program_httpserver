@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string>
 #include <vector>
+#include <string_view>
 
 // HTTP 工具类：文件读写、URL 编解码、状态码与 MIME 映射、路径合法性判断
 class Util
@@ -31,4 +32,11 @@ public:
     static bool ValidPath(const std::string &path);
     // 该函数按照分隔符sep将src分割成数组arr，并返回数组大小
     static size_t Split(const std::string &src, const std::string &sep, std::vector<std::string> *arr);
+    //
+    static std::string_view findTheValidSubstr(std::string_view src);
+    static bool trimAllOWS(std::string& src);
+    static std::string_view trimOwsOnBothEnd(std::string_view src);
+    static bool transferCase(std::string& src);
+    private:
+    Util()=delete;
 };

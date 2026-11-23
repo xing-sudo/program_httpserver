@@ -6,7 +6,8 @@
 #include <cstdio>
 #include <fstream>
 #include <unordered_map>
-
+#include <algorithm>
+#include <string_view>
 // 状态码 -> 描述内容 映射
 const std::unordered_map<int, std::string> _statu_msg = {
     {100, "Continue"},
@@ -347,4 +348,56 @@ size_t Util::Split(const std::string &src, const std::string &sep, std::vector<s
         offset = pos + sep.size();
     }
     return arr->size();
+}
+std::string_view Util::findTheValidSubstr(std::string_view src)
+{
+    const auto begin = src.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos)
+    {
+        return {};
+    }
+    const auto end = src.find_last_not_of(" \t\r\n");
+    return src.substr(begin, end - begin + 1);
+}
+bool Util::trimAllOWS(std::string &src)
+{
+    if (src.empty())
+    {
+        return false;
+    }
+    src.erase(std::remove_if(src.begin(), src.end(), [](char c)
+                             { return c == ' ' || c == '\t'; }),
+              src.end());
+    return true;
+}
+bool Util::transferCase(std::string &src)
+{
+    if (src.empty())
+    {
+        return false;
+    }
+    const auto lower = [](char c)
+    {
+        return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+    };
+    for(auto& e:src)
+    {
+        e=lower(e);
+    }
+    return true;
+}
+std::string_view Util::trimOwsOnBothEnd(std::string_view src)
+{
+    if(src.empty())
+    {
+        return "";
+    }
+    const auto begin = src.find_first_not_of(" \t");
+    if(begin==std::string::npos)
+    {
+        return "";
+    }
+    const auto end=src.find_last_not_of(" \t");
+    src=src.substr(begin,end-begin+1);
+    return "";
 }

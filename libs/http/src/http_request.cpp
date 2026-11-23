@@ -1,6 +1,6 @@
 #include "http_request.h"
 #include "logger.h"
-
+#include "http_utility.h"
 #include <charconv>
 #include <system_error>
 
@@ -15,7 +15,6 @@ namespace
         const auto last = value.find_last_not_of(" \t"); // 从尾部开始找
         return value.substr(first, last - first + 1);
     }
-
     bool EqualsIgnoreCase(std::string_view lhs, std::string_view rhs)
     {
         if (lhs.size() != rhs.size())
@@ -88,8 +87,6 @@ void HttpRequest::Reset()
     _matches.swap(match);
     _headers.clear();
     _params.clear();
-    hasContentLength=false;
-    hasTransferEncoding=false;
 }
 bool HttpRequest::SetHeader(std::string key, std::string_view value)
 {
@@ -112,23 +109,107 @@ bool HttpRequest::SetHeader(std::string key, std::string_view value)
         {
             it->second.push_back(',');
             it->second.append(value);
-            return true;//success
+            return true; // success
         }
-        return false;//insert fail
-    }
-    if(key=="transfer-encoding")
-    {
-        hasTransferEncoding=true;
-    }
-    if(key=="content-length")
-    {
-        hasContentLength=true;
+        if (key == "transfer-encoding")
+        {
+            it->second.push_back(',');
+            it->second.append(value);
+            return true;
+        }
+        return false; // has insert
     }
     _headers.emplace(std::move(key), std::string(value));
     return true;
 }
-
-int HttpRequest::ContentLength(size_t* res) const
+bodyHandleMethods HttpRequest::chooseTheMethods()
+{
+    bool cl = false;
+    bool tf = false;
+    bool openChunk = false;
+    auto iter = _headers.find("content-length");
+    if (iter != _headers.end())
+    {
+        cl = true;
+    }
+    iter = _headers.find("transfer-encoding");
+    if (iter != _headers.end())
+    {
+        tf = true;
+    }
+    if (cl && tf)
+    {
+        return bodyHandleMethods::CONFLICT;
+    }
+    if (cl)
+    {
+        return bodyHandleMethods::CONTENTLENGTH;
+    }
+    if (!tf)
+    {
+        return bodyHandleMethods::NONE;
+    }
+    openChunk = isNeedOpenChunkMode();
+    if (!openChunk)
+    {
+        return bodyHandleMethods::UNSUPPORTED;
+    }
+    return bodyHandleMethods::CHUNKED;
+}
+bool HttpRequest::isNeedOpenChunkMode()
+{
+    auto iter = _headers.find("transfer-encoding");
+    if (iter == _headers.end())
+    {
+        return false;
+    }
+    std::string val = iter->second;
+    Util::transferCase(val);
+    std::string_view value = val;
+    std::string_view seeMap;
+    uint32_t count = 0;
+    uint32_t other = 0;
+    bool isEmptyToken = false;
+    size_t pos;
+    for (size_t i = 0; i < value.size();)
+    {
+        pos = value.find(',', i);
+        if (pos != std::string::npos)
+        {
+            if (pos == val.size() - 1)
+                isEmptyToken = true;
+            seeMap = value.substr(i, pos - i);
+            seeMap = Util::trimOwsOnBothEnd(seeMap);
+            if (seeMap == "chunked")
+            {
+                count++;
+                i = pos + 1;
+                continue;
+            }
+            other++;
+            i = pos + 1;
+        }
+        else
+        {
+            seeMap = value.substr(i);
+            seeMap = Util::trimOwsOnBothEnd(seeMap);
+            if (seeMap == "chunked")
+            {
+                count++;
+                i = value.size();
+                continue;
+            }
+            other++;
+            i = value.size();
+        }
+    }
+    if (count == 1 && other == 0 && isEmptyToken == false)
+    {
+        return true;
+    }
+    return false;
+}
+int HttpRequest::ContentLength(size_t *res) const
 {
     // 获取Content-Length字段
     bool ret = Hasheader("Content-Length");
@@ -137,21 +218,23 @@ int HttpRequest::ContentLength(size_t* res) const
         return 0;
     }
     std::string_view len = GetHeader("Content-Length");
-    if(len.data()==nullptr)
+    if (len.data() == nullptr)
     {
         ERR_LOG("content_length is invalid:the value is null");
-        return 1;//bad request
+        return 1; // bad request
     }
-   
-    const auto& frcr=std::from_chars(len.data(),len.data()+len.size(),*res);
-    if(frcr.ec==std::errc(0)&&frcr.ptr==len.data()+len.size())
+
+    const auto &frcr = std::from_chars(len.data(), len.data() + len.size(), *res);
+    if (frcr.ec == std::errc(0) && frcr.ptr == len.data() + len.size())
     {
         return 0;
-    }else if(frcr.ec==std::errc::invalid_argument || frcr.ptr!=len.data()+len.size())
+    }
+    else if (frcr.ec == std::errc::invalid_argument || frcr.ptr != len.data() + len.size())
     {
         ERR_LOG("HttpRequest::ContentLength: ContentLength is invalid");
         return 1;
-    }else if(frcr.ec==std::errc::result_out_of_range)
+    }
+    else if (frcr.ec == std::errc::result_out_of_range)
     {
         ERR_LOG("HttpRequest::ContentLength: ContentLength is invalid: the value is outflow ");
         return -1;
@@ -181,14 +264,14 @@ bool HttpRequest::HasConnectionToken(std::string_view wanted) const
 
 bool HttpRequest::Close() const
 {
-    //先假设不需要关闭，只处理要关闭的情况
+    // 先假设不需要关闭，只处理要关闭的情况
     bool isClose = false;
     // 此处只负责 HTTP/1.x；其他主版本需要对应的协议处理器。
-    if (_version.major != 1 || HasConnectionToken("close"))//1.0进来没有带close这个不执行，1.1进来不带close也不执行
+    if (_version.major != 1 || HasConnectionToken("close")) // 1.0进来没有带close这个不执行，1.1进来不带close也不执行
         isClose = true;
 
     // HTTP/1.0 显式保活；HTTP/1.1 及兼容的后续次版本默认保活。
-    if (_version.minor == 0 && !HasConnectionToken("keep-alive"))//特意拦截1.0看看有没有keep-alive没有就关闭
+    if (_version.minor == 0 && !HasConnectionToken("keep-alive")) // 特意拦截1.0看看有没有keep-alive没有就关闭
         isClose = true;
 
     return isClose;

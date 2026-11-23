@@ -2,17 +2,48 @@
 
 #include <regex>
 #include <string>
+#include <string_view>
 #include <vector>
+#include <set>
+#include <charconv>
+#include <algorithm>
 
 #include "http_utility.h"
 
 constexpr size_t max_line_size = 8192u; // 最大行长度
-constexpr std::size_t max_body_size = 30u * 1024u * 1024u;
+constexpr size_t max_body_size = 30u * 1024u * 1024u;
 constexpr size_t max_header_bytes = 64u * 1024u;
 constexpr size_t max_header_count = 100u;
+constexpr size_t max_comp_chunk_len = 100u; // 最大已完成chunk行长度
+constexpr size_t max_chunk_len = 100u;      // 最大未完成chunk行字符串长度
+constexpr size_t max_size_len = 2048;       // 最大转换长度
+constexpr size_t max_length_trailer = 1024; // 最大trailer行长度
+constexpr size_t max_trailer_limit = 1024;
+constexpr size_t max_trailer_count = 100;        // 最大接收trailer的个数
+constexpr size_t max_byte_trailer = 1024u * 16u; // 最大接收字节数
+namespace
+{
+    bool isTrailerHeadInvalid(unsigned char src)
+    {
+        return std::isalnum(src) || std::string_view("!#$%&'*+-.^_`|~").find(src) != std::string_view::npos || std::isalpha(src);
+    }
 
+    bool IsValidFieldValue(std::string_view value)
+    {
+        for (unsigned char c : value)
+        {
+            if (c == 0 || c == '\r' || c == '\n' ||
+                (c < 0x20 && c != '\t'))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+};
 bool Httpcontext::RecvHttpLine(Buffer *buff)
 {
+    ERR_LOG("");
     if (_recv_status != RECV_HTTP_LINE)
     {
         return false;
@@ -44,7 +75,7 @@ bool Httpcontext::RecvHttpLine(Buffer *buff)
     return true;
 }
 
-bool Httpcontext::RecvHttpHead(Buffer *buff)
+bool Httpcontext::RecvHttpHead(Buffer *buff, bool &isChunked)
 {
     if (_recv_status != RECV_HTTP_HEAD)
     {
@@ -99,23 +130,332 @@ bool Httpcontext::RecvHttpHead(Buffer *buff)
         }
         nowCount++;
     }
-    int res = _request.getExistCLAndTE();
-    if (res == 2)
+    bodyHandleMethods res;
+    res = _request.getBodyHandleMethod();
+    if (res == bodyHandleMethods::CONFLICT)
     {
         ERR_LOG("Httpcontext::RecvHttpHead: the both of TE and CL exist at the same time");
         Fail(400);
         return false;
     }
-    else if (res == 1)
+    else if (res == bodyHandleMethods::CHUNKED)
     {
-        ERR_LOG("Httpcontext::RecvHttpHead: we server is not support TE");
+        DBG_LOG("Httpcontext::RecvHttpHead: open chunked transfer encoding");
+        isChunked = true;
+    }
+    else if (res == bodyHandleMethods::UNSUPPORTED)
+    {
+        ERR_LOG("Httpcontext::RecvHttpHead: we server no support this encoding method");
         Fail(501);
         return false;
     }
     _recv_status = RECV_HTTP_BODY;
     return true;
 }
+bool Httpcontext::handleChunkLen(Buffer *buf)
+{
+    if (chunkBobyStatus != chunkStatus::HANDLE_LEN || buf == nullptr)
+    {
+        ERR_LOG("Httpcontext::handleChunkLen: essential condition no enough");
+        chunkHandleType = chunkType::ERROR;
+        return false;
+    }
+    std::string val = buf->Getline();
+    if (val.empty())
+    {
+        if (buf->ReadAbleSize() > max_chunk_len)
+        {
+            ERR_LOG("Httpcontext::handleChunkLen: chunk len so long");
+            chunkHandleType = chunkType::ERROR;
+            Fail(400);
+            return false;
+        }
+        DBG_LOG("Httpcontext::handleChunkLen: buffer data not enough to read");
+        chunkHandleType = chunkType::NEEDMORE;
+        return true;
+    }
 
+    if (!val.ends_with("\r\n"))
+    {
+        ERR_LOG("Httpcontext::handleChunkLen: invalid request");
+        Fail(400);
+        chunkHandleType = chunkType::ERROR;
+        return false;
+    }
+    if (val.size() > max_comp_chunk_len)
+    {
+        ERR_LOG("");
+        Fail(400);
+        chunkHandleType = chunkType::ERROR;
+        return false;
+    }
+    std::string_view line = Util::findTheValidSubstr(val);
+    size_t size = max_size_len;
+    auto [ptr, ec] = std::from_chars(line.data(), line.data() + line.size(), size, 16);
+    if (ec != std::errc{} || ptr != line.data() + line.size())
+    {
+        ERR_LOG("Httpcontext::handleChunkLen: parse chunk body fail");
+        Fail(400);
+        chunkHandleType = chunkType::ERROR;
+        return false;
+    }
+    if (size == 0)
+    {
+        chunkLen = 0;
+        chunkBobyStatus = chunkStatus::HANDLE_TRAILERS;
+        return true;
+    }
+    if (size > max_size_len)
+    {
+        ERR_LOG("Httpcontext::handleChunkLen: invalid chunk length");
+        Fail(400);
+        chunkHandleType = chunkType::ERROR;
+        return false;
+    }
+    chunkLen = size;
+    if (chunkLen > max_body_size - _request._body.size())
+    {
+        ERR_LOG("Httpcontext::handleChunkLen: excceed the limit size of body");
+        chunkHandleType = chunkType::ERROR;
+        Fail(413);
+        return false;
+    }
+    chunkBobyStatus = chunkStatus::HANDLE_DATA;
+    return true;
+}
+
+bool Httpcontext::handleChunkData(Buffer *buf)
+{
+    if (chunkBobyStatus != chunkStatus::HANDLE_DATA || buf == nullptr)
+    {
+        ERR_LOG("Httpcontext::handleChunkData: essential condition no enough");
+        chunkHandleType = chunkType::ERROR;
+        return false;
+    }
+    if (buf->ReadAbleSize() < chunkLen)
+    {
+        DBG_LOG("Httpcontext::handleChunkData: buffer data no enough to read");
+        chunkHandleType = chunkType::NEEDMORE;
+        return true;
+    }
+    const size_t realLen = std::min<size_t>(buf->ReadAbleSize(), chunkLen);
+    chunkLen -= realLen;
+    _request._body.append(buf->ReadAsstring(realLen));
+    if (chunkLen == 0)
+    {
+        DBG_LOG("Httpcontext::handleChunkData: waitCRLF");
+        chunkBobyStatus = chunkStatus::HANDLE_DATA_CRLF;
+        return true;
+    }
+    return true;
+}
+bool Httpcontext::handleChunkCRLF(Buffer *buf)
+{
+    if (chunkBobyStatus != chunkStatus::HANDLE_DATA_CRLF || buf == nullptr)
+    {
+        ERR_LOG("Httpcontext::handleChunkCRLF: essential condition no enough");
+        chunkHandleType = chunkType::ERROR;
+        return false;
+    }
+    if (buf->ReadAbleSize() < 2)
+    {
+        DBG_LOG("Httpcontext::handleChunkCRLF: waitCRLF");
+        chunkHandleType = chunkType::NEEDMORE;
+        return true;
+    }
+    std::string val = buf->ReadAsstring(2);
+    if (val != "\r\n")
+    {
+        ERR_LOG("Httpcontext::handleChunkCRLF: invalid data in this status,data shoudle be CRLF");
+        chunkBobyStatus = chunkStatus::HANDLE_LEN;
+        chunkHandleType = chunkType::ERROR;
+        Fail(400);
+        return false;
+    }
+    chunkBobyStatus = chunkStatus::HANDLE_LEN;
+    return true;
+}
+bool Httpcontext::handleChunkTrailers(Buffer *buf)
+{
+    if (chunkBobyStatus != chunkStatus::HANDLE_TRAILERS || buf == nullptr)
+    {
+        ERR_LOG("Httpcontext::handleChunkTrailers: essential condition no enough");
+        chunkHandleType = chunkType::ERROR;
+        return false;
+    }
+    std::string line;
+    while (buf->ReadAbleSize())
+    {
+        if (trailerCount > max_trailer_count || trailerByte > max_byte_trailer)
+        {
+            ERR_LOG("Httpcontext::handleChunkTrailers: excceed the max count of receive trailer");
+            chunkHandleType = chunkType::ERROR;
+            Fail(400);
+            return false;
+        }
+        line = buf->Getline();
+        if (line.empty())
+        {
+            if (buf->ReadAbleSize() > max_trailer_limit || buf->ReadAbleSize() > max_byte_trailer - trailerByte)
+            {
+                ERR_LOG("Httpcontext::handleChunkTrailers: excceed trailer limit");
+                chunkHandleType = chunkType::ERROR;
+                Fail(400);
+                return false;
+            }
+            DBG_LOG("Httpcontext::handleChunkTrailers: wait more data to read");
+            chunkHandleType = chunkType::NEEDMORE;
+            return true;
+        }
+        if (line.size() > max_length_trailer)
+        {
+            ERR_LOG("Httpcontext::handleChunkTrailers: exceed the max length of trailer");
+            chunkHandleType = chunkType::ERROR;
+            Fail(400);
+            return false;
+        }
+        if (line.size() == 1 && line[0] == '\n')
+        {
+            ERR_LOG("Httpcontext::handleChunkTrailers: invalid data");
+            chunkHandleType = chunkType::ERROR;
+            Fail(400);
+            return false;
+        }
+        if (line.size() == 2 && line == "\r\n")
+        {
+            chunkBobyStatus = chunkStatus::HANDLE_OVER;
+            return true;
+        }
+        if (line.back() == '\n' && line[line.size() - 2] != '\r')
+        {
+            ERR_LOG("Httpcontext::handleChunkTrailers: invalid data");
+            chunkHandleType = chunkType::ERROR;
+            Fail(400);
+            return false;
+        }
+        std::string_view val(line);
+        val.remove_suffix(2);
+        const auto res = val.find_first_of("\r\n");
+        if (res != std::string::npos)
+        {
+            ERR_LOG("Httpcontext::handleChunkTrailers: invalid data");
+            chunkHandleType = chunkType::ERROR;
+            Fail(400);
+            return false;
+        }
+        const auto ret = val.find_first_of(":");
+        if (ret == std::string::npos || ret == 0)
+        {
+            ERR_LOG("Httpcontext::handleChunkTrailers: invalid data");
+            chunkHandleType = chunkType::ERROR;
+            Fail(400);
+            return false;
+        }
+        std::string_view tail = val.substr(ret + 1, val.size() - ret - 1);
+        std::string_view head = val.substr(0, ret);
+        tail = Util::trimOwsOnBothEnd(tail);
+        bool valid = true;
+        bool fieldValValid = true;
+        for (auto &e : head)
+        {
+            valid = isTrailerHeadInvalid(e);
+            if (!valid)
+                break;
+        }
+        fieldValValid = IsValidFieldValue(tail);
+        if (!valid || !fieldValValid)
+        {
+            ERR_LOG("Httpcontext::handleChunkTrailers: invalid data");
+            chunkHandleType = chunkType::ERROR;
+            Fail(400);
+            return false;
+        }
+        if (max_byte_trailer - trailerByte < line.size())
+        {
+            ERR_LOG("Httpcontext::handleChunkTrailers: token is at limit");
+            chunkHandleType = chunkType::ERROR;
+            Fail(413);
+            return false;
+        }
+        trailerCount++;
+        trailerByte += line.size();
+    }
+    if (trailerByte < max_byte_trailer)
+    {
+        chunkHandleType = chunkType::NEEDMORE;
+        return true;
+    }
+    chunkHandleType = chunkType::ERROR;
+    Fail(400);
+    return false;
+}
+bool Httpcontext::RecvHttpBody_chunk(Buffer *buff)
+{
+    if (_recv_status != RECV_HTTP_BODY)
+    {
+        ERR_LOG("Httpcontext::RecvHttpBody_chunk: the status of httpbody is error");
+        return false;
+    }
+    chunkHandleType = chunkType::PROCESS;
+    while (chunkHandleType == chunkType::PROCESS)
+    {
+        switch (chunkBobyStatus)
+        {
+        case chunkStatus::HANDLE_LEN:
+
+            if (!handleChunkLen(buff))
+            {
+                ERR_LOG("Httpcontext::RecvHttpBody_chunk: handleChunkLen fail");
+                return false;
+            }
+            break;
+        case chunkStatus::HANDLE_DATA:
+            if (!handleChunkData(buff))
+            {
+                ERR_LOG("Httpcontext::RecvHttpBody_chunk: handleChunkData fail");
+                return false;
+            }
+            break;
+        case chunkStatus::HANDLE_DATA_CRLF:
+            if (!handleChunkCRLF(buff))
+            {
+                ERR_LOG("Httpcontext::RecvHttpBody_chunk: handleChunkCRLF fail");
+                return false;
+            }
+            break;
+        case chunkStatus::HANDLE_OVER:
+            if (!handleChunkOver())
+            {
+                ERR_LOG("Httpcontext::RecvHttpBody_chunk: handleChunkOver fail invalid status");
+                return false;
+            }
+            break;
+        case chunkStatus::HANDLE_TRAILERS:
+            if (!handleChunkTrailers(buff))
+            {
+                ERR_LOG("Httpcontext::RecvHttpBody_chunk: handleChunkTrailers fail");
+                return false;
+            }
+            break;
+        }
+    }
+    if (chunkHandleType == chunkType::ERROR)
+    {
+        ERR_LOG("Httpcontext::RecvHttpBody_chunk: parse chunk body error");
+        return false;
+    }
+    if (chunkHandleType == chunkType::NEEDMORE)
+    {
+        DBG_LOG("Httpcontext::RecvHttpBody_chunk : parse chunk body need more data");
+        return true;
+    }
+    if (chunkHandleType == chunkType::DONE)
+    {
+        DBG_LOG("Httpcontext::RecvHttpBody_chunk: parse success");
+        return true;
+    }
+    return false;
+}
 bool Httpcontext::RecvHttpBody(Buffer *buff)
 {
     if (_recv_status != RECV_HTTP_BODY)
@@ -246,13 +586,26 @@ void Httpcontext::RecvHttpRequest(Buffer *buff)
         if (_recv_status != RECV_HTTP_HEAD)
             return;
     case RECV_HTTP_HEAD:
-        if (!RecvHttpHead(buff))
+        if (!RecvHttpHead(buff, isChunk))
             return;
         if (_recv_status != RECV_HTTP_BODY)
             return;
     case RECV_HTTP_BODY:
-        if (!RecvHttpBody(buff))
+        if (!isChunk)
+        {
+            if (!RecvHttpBody(buff))
+                ERR_LOG(" Httpcontext::RecvHttpRequest: recvhttpbody fail content-length error");
             return;
+        }
+        else
+        {
+            if (!RecvHttpBody_chunk(buff))
+            {
+                ERR_LOG(" Httpcontext::RecvHttpRequest: recvhttpbody fail transfer-encoding error");
+                return;
+            }
+        }
+        return;
     }
     return;
 }

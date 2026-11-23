@@ -22,7 +22,8 @@ local-wrk2-*
 *.user
 *.user.*
 *.suo
-
+# 无光的markdown
+*.md
 # 编译中间文件与库
 *.o
 *.d

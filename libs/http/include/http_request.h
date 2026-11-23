@@ -8,7 +8,13 @@
 #include <utility>
 #include <string_view>
 // 储存HTTP信息要素:请求方法，请求路径，请求版本，请求头部，请求内容，content-length,长短连接
-
+enum class bodyHandleMethods{
+    NONE=0,
+    CONTENTLENGTH,
+    CHUNKED,
+    UNSUPPORTED,
+    CONFLICT
+};
 class HttpRequest
 {
 public:
@@ -22,8 +28,6 @@ public:
         bool Parse(std::string_view text);
         std::string ToString() const;
     };
-    bool hasContentLength = false;
-    bool hasTransferEncoding = false;
     std::string _method;                                   // 请求方法
     std::string _path;                                     // 请求路径
     HttpVersion _version;                                  // 版本
@@ -31,6 +35,9 @@ public:
     std::smatch _matches;                                  // 资源路径的正则提取数据
     std::unordered_map<std::string, std::string> _headers; // 头部
     std::unordered_map<std::string, std::string> _params;  // 查询字符串
+private:
+    bodyHandleMethods chooseTheMethods();
+    bool isNeedOpenChunkMode();
 public:
     HttpRequest() = default;
     void Reset();
@@ -39,20 +46,10 @@ public:
     // 按逗号逐项解析 Connection，裁剪空白并忽略选项大小写。
     bool HasConnectionToken(std::string_view token) const;
     bool SetHeader(std::string key, std::string_view value);
-    inline int getExistCLAndTE()
+   inline bodyHandleMethods getBodyHandleMethod()
     {
-        int res=0;
-        if(hasTransferEncoding)
-        {
-            res=1;
-        }
-        if(hasTransferEncoding&&hasContentLength)
-        {
-            res=2;
-        }
-        return res;
+        return chooseTheMethods();
     }
-
     // 判断是否存在对应的字段
     bool Hasheader(const std::string &key) const
     {
