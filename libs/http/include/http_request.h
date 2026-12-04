@@ -112,5 +112,8 @@ public:
         return "";
     }
     int ContentLength(size_t *res) const; // 获取正文长度
+    // 判断 Content-Type 的媒体类型是否为 application/json。
+    // 允许带参数，例如 application/json; charset=utf-8。
+    bool IsJsonContentType() const;
     bool Close() const;                   // 判断是否是短链接
 };

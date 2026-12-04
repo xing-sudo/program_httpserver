@@ -26,6 +26,7 @@ private:
     std::string _basedir;   // 静态资源根目录
     TcpServer _server;
 private:
+    HttpServer(int port, int timerout);
     void ErrorHandler(const HttpRequest &req, HttpResponse *rsp);
     void FileHandler(const HttpRequest &req, HttpResponse *rsp);              // 静态资源处理
     void Dispatcher(HttpRequest &req, HttpResponse *rsp, Handlers &handlers); // 动态资源处理
@@ -35,7 +36,11 @@ private:
     void OnMessage(const PtrConnection &conn, Buffer *buf); // buffer内的数据处理
     void WriteResponse(const PtrConnection &conn, const HttpRequest &req, HttpResponse &rsp,bool needClose=false); // 构造响应
 public:
-    HttpServer(int port, int timerout);
+    static HttpServer& getInstance(int port=8080, int timeout=0)
+    {
+        static HttpServer server(port,timeout);
+        return server;
+    }
     void SetBaseDir(const std::string &basedir);
     // 设置四个请求方法的正则表达式和处理函数
     void Get(const std::string &pattern, const Handler &handler)
@@ -62,4 +67,8 @@ public:
     {
         _server.Start();
     }
+    HttpServer(const HttpServer& other)=delete;
+    HttpServer(HttpServer&& other)=delete;
+    HttpServer& operator=(HttpServer&& other)=delete;
+    HttpServer& operator=(const HttpServer& other)=delete;
 };

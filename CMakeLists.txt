@@ -43,11 +43,17 @@ add_library(http STATIC
     libs/http/src/http_response.cpp
     libs/http/src/http_server.cpp
     libs/http/src/http_utility.cpp
+    libs/http/src/http_ai.cpp
 )
+find_package(nlohmann_json CONFIG REQUIRED)
+find_package(CURL REQUIRED)
 target_include_directories(http PUBLIC 
 libs/http/include
+third_party
 )
-target_link_libraries(http PUBLIC net)
+target_link_libraries(http PUBLIC net
+nlohmann_json::nlohmann_json
+CURL::libcurl)
 
 # 生成三个可执行目标
 add_executable(tmp app/tmp.cpp)

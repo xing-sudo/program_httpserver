@@ -89,6 +89,27 @@ void TestConnectionOptions()
     Check(request.GetHeader("AUTHORIZATION") == "Bearer AbC123", "preserve value case/internal space");
 }
 
+void TestJsonContentType()
+{
+    HttpRequest request;
+    Check(!request.IsJsonContentType(), "missing content type");
+
+    request.SetHeader("Content-Type", "application/json");
+    Check(request.IsJsonContentType(), "application/json");
+
+    request.Reset();
+    request.SetHeader("content-type", " Application/JSON ; charset=utf-8 ");
+    Check(request.IsJsonContentType(), "application/json with parameter");
+
+    request.Reset();
+    request.SetHeader("Content-Type", "application/json-patch+json");
+    Check(!request.IsJsonContentType(), "json subtype is not chat json");
+
+    request.Reset();
+    request.SetHeader("Content-Type", "text/plain; charset=utf-8");
+    Check(!request.IsJsonContentType(), "plain text content type");
+}
+
 void TestIncrementalParsing()
 {
     Httpcontext context;
@@ -121,6 +142,7 @@ int main()
     {
         TestVersions();
         TestConnectionOptions();
+        TestJsonContentType();
         TestIncrementalParsing();
         std::cout << "HTTP version, Connection and incremental parsing checks passed\n";
     }

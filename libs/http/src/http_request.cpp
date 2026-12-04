@@ -262,6 +262,17 @@ bool HttpRequest::HasConnectionToken(std::string_view wanted) const
     return false;
 }
 
+bool HttpRequest::IsJsonContentType() const
+{
+    const std::string_view value = GetHeader("content-type");
+    if (value.empty())
+        return false;
+
+    const auto semicolon = value.find(';');
+    const std::string_view media_type = TrimOws(value.substr(0, semicolon));
+    return EqualsIgnoreCase(media_type, "application/json");
+}
+
 bool HttpRequest::Close() const
 {
     // 先假设不需要关闭，只处理要关闭的情况

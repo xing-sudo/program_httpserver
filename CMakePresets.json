@@ -1,0 +1,12 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "Default Config",
+      "generator": "Ninja",
+      "binaryDir": "./build",
+      "toolchainFile": "/home/ubuntu/vcpkg/scripts/buildsystems/vcpkg.cmake"
+    }
+  ]
+}
